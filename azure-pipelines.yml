@@ -1,0 +1,97 @@
+trigger: none
+pr: none
+
+variables:
+  - group: terraform-secrets
+  - name: TF_IN_AUTOMATION
+    value: true
+  - name: TF_VAR_admin_username
+    value: $(TF_ADMIN_USERNAME)
+  - name: TF_VAR_admin_password
+    value: $(TF_ADMIN_PASSWORD)
+
+stages:
+  - stage: Validate
+    displayName: Terraform validate
+    jobs:
+      - job: validate
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            clean: true
+
+          - task: UseTerraform@0
+            displayName: "Install Terraform"
+            inputs:
+              terraformVersion: '1.8.5'
+
+          - script: terraform fmt -check
+            displayName: "Terraform fmt"
+
+          - script: terraform init -input=false
+            displayName: "Terraform init"
+
+          - script: terraform validate
+            displayName: "Terraform validate"
+
+  - stage: Plan
+    displayName: Terraform plan
+    dependsOn: Validate
+    jobs:
+      - job: plan
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            clean: true
+
+          - task: AzureCLI@2
+            displayName: "Terraform init/plan"
+            inputs:
+              azureSubscription: "azure-sp-connection"
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                terraform -version
+                terraform init -input=false
+                terraform plan -out=tfplan -input=false \
+                  -var "admin_username=${TF_VAR_admin_username}" \
+                  -var "admin_password=${TF_VAR_admin_password}"
+
+          - publish: $(System.DefaultWorkingDirectory)/tfplan
+            artifact: tfplan
+
+  - stage: Apply
+    displayName: Terraform apply
+    dependsOn: Plan
+    condition: succeeded()
+    jobs:
+      - deployment: apply
+        displayName: "Apply with approval"
+        environment: training
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  clean: true
+
+                - task: DownloadPipelineArtifact@2
+                  displayName: "Download plan artifact"
+                  inputs:
+                    buildType: current
+                    artifactName: tfplan
+                    targetPath: $(System.DefaultWorkingDirectory)
+
+                - task: AzureCLI@2
+                  displayName: "Terraform init/apply"
+                  inputs:
+                    azureSubscription: "azure-sp-connection"
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      terraform init -input=false
+                      terraform apply -input=false $(System.DefaultWorkingDirectory)/tfplan
